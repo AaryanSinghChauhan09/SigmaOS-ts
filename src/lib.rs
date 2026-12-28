@@ -1,445 +1,387 @@
-//! ts — SigmaOS ts component
+//! ts — timestamp input filter for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Clean-room Rust port of OpenBSD `usr.bin/ts` (itself a rewrite of the
+//! moreutils `ts`): prepends a `strftime`-formatted timestamp to every
+//! input line.
+//!
+//! Contract (OpenBSD ts.c):
+//! - `ts [-i | -s] [-m] [format]`; default format `%b %d %H:%M:%S`,
+//!   `%H:%M:%S` for `-i`/`-s`.
+//! - Timestamp + single space is emitted lazily before the first byte of
+//!   each line (blank lines included); input not ending in `\n` still
+//!   gets a timestamp on its partial last line.
+//! - `%.S` / `%.s` / `%.T` in the format are rewritten to the matching
+//!   strftime spec plus a literal `.` and a 6-digit microsecond field,
+//!   patched per line (`%S.`→`SS.ffffff`, `%s.`→epoch.usec, `%T.`→`H:MM:SS.usec`).
+//! - `-i` timestamps are elapsed since the previous line, `-s` since
+//!   program start; both use `CLOCK_MONOTONIC` and render in UTC
+//!   (OpenBSD forces `TZ=UTC` for interval math).
+//! - `-m` renders `CLOCK_MONOTONIC` plus the start-time realtime offset,
+//!   i.e. a wall clock immune to system-time jumps.
+//! - `-r` (moreutils relative-date mode) is not implemented.
 
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+use std::io::{self, BufRead, Write};
+
+/// Timestamp mode selected by flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Wall clock (`CLOCK_REALTIME` + `localtime`).
+    Absolute,
+    /// Elapsed since previous line (`-i`).
+    Incremental,
+    /// Elapsed since program start (`-s`).
+    SinceStart,
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// A `struct timespec` pair.
+#[derive(Debug, Clone, Copy, Default)]
+struct Timespec {
+    sec: i64,
+    nsec: i64,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+impl Timespec {
+    /// `a - b` with nanosecond borrow, matching `timespecsub`.
+    fn sub(a: Self, b: Self) -> Self {
+        let mut sec = a.sec - b.sec;
+        let mut nsec = a.nsec - b.nsec;
+        if nsec < 0 {
+            nsec += 1_000_000_000;
+            sec -= 1;
         }
-        Ok(())
+        Self { sec, nsec }
     }
 
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+    /// `a + b` with nanosecond carry, matching `timespecadd`.
+    fn add(a: Self, b: Self) -> Self {
+        let mut sec = a.sec + b.sec;
+        let mut nsec = a.nsec + b.nsec;
+        if nsec >= 1_000_000_000 {
+            nsec -= 1_000_000_000;
+            sec += 1;
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
+        Self { sec, nsec }
+    }
+}
+
+fn clock_gettime(clock: libc::clockid_t) -> io::Result<Timespec> {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: `ts` is a valid out-pointer for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(clock, &mut ts) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Timespec {
+        sec: ts.tv_sec as i64,
+        nsec: ts.tv_nsec as i64,
+    })
+}
+
+/// `ts` engine: holds the parsed format, clock selection, and interval
+/// bookkeeping. One instance per process run.
+pub struct Ts {
+    mode: Mode,
+    monotonic_wall: bool,
+    /// Transformed format with `%.X` already rewritten to `%X.` + 6
+    /// placeholder bytes.
+    format: Vec<u8>,
+    /// Byte offsets of each 6-byte microsecond patch field.
+    usec_patches: Vec<usize>,
+    clock: libc::clockid_t,
+    start: Timespec,
+    /// realtime - monotonic captured at start; used by `-m`.
+    utc_offset: Timespec,
+    last: Timespec,
+}
+
+impl Ts {
+    /// Create a `ts` engine. `format` is the user's strftime format
+    /// (`None` selects the mode default). `monotonic` is `-m`.
+    pub fn new(mode: Mode, monotonic: bool, format: Option<&str>) -> io::Result<Self> {
+        let fmt = format.unwrap_or(match mode {
+            Mode::Absolute => "%b %d %H:%M:%S",
+            _ => "%H:%M:%S",
+        });
+        let clock = match mode {
+            Mode::Absolute if monotonic => libc::CLOCK_MONOTONIC,
+            Mode::Absolute => libc::CLOCK_REALTIME,
+            _ => libc::CLOCK_MONOTONIC,
+        };
+        let (format, usec_patches) = transform_format(fmt.as_bytes());
+        // OpenBSD forces TZ=UTC for interval calculations so that both
+        // localtime and strftime's TZ-sensitive specs (%s, %z) render
+        // durations correctly. glibc applies the TZ offset to %s even
+        // for gmtime-produced tm, so we must set the environment —
+        // exactly like the reference setenv("TZ", "UTC", 1).
+        if mode != Mode::Absolute {
+            // Process-global like the C original's setenv().
+            std::env::set_var("TZ", "UTC");
+        }
+        let start = clock_gettime(clock)?;
+        // OpenBSD: utc_offset = realtime - monotonic at start (used by -m).
+        let utc_offset = if monotonic && mode == Mode::Absolute {
+            Timespec::sub(clock_gettime(libc::CLOCK_REALTIME)?, start)
+        } else {
+            Timespec::default()
+        };
+        Ok(Self {
+            mode,
+            monotonic_wall: monotonic,
+            format,
+            usec_patches,
+            clock,
+            start,
+            utc_offset,
+            last: start,
+        })
     }
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
+    /// Sample the clock and render the timestamp for the next line.
+    pub fn timestamp(&mut self) -> io::Result<Vec<u8>> {
+        let now = clock_gettime(self.clock)?;
+        let ts = match self.mode {
+            Mode::Absolute => {
+                if self.monotonic_wall {
+                    Timespec::add(now, self.utc_offset)
+                } else {
+                    now
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
+            Mode::Incremental => {
+                let d = Timespec::sub(now, self.last);
+                self.last = now;
+                d
+            }
+            Mode::SinceStart => Timespec::sub(now, self.start),
+        };
+        self.format_ts(&ts)
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
+    /// strftime the (possibly patched) format for `ts`.
+    fn format_ts(&self, ts: &Timespec) -> io::Result<Vec<u8>> {
+        // SAFETY: `t` is a fully initialized `struct tm` produced by
+        // localtime_r/gmtime_r; `raw` is a NUL-terminated C string view
+        // of `self.format` (transform_format appends the NUL).
+        let mut t: libc::tm = unsafe { std::mem::zeroed() };
+        let timep = ts.sec as libc::time_t;
+        // All modes render through localtime: interval modes run under
+        // TZ=UTC (set in `new`), absolute modes honor the process TZ.
+        let tm_ptr =
+            // SAFETY: `t` is a valid out-pointer; `timep` is a time_t.
+            unsafe { libc::localtime_r(&timep, &mut t) };
+        if tm_ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Patch microsecond fields: tv_nsec / 1000 as %06d.
+        let mut patched = self.format.clone();
+        if !self.usec_patches.is_empty() {
+            let us = format!("{:06}", ts.nsec / 1000);
+            for &pos in &self.usec_patches {
+                patched[pos..pos + 6].copy_from_slice(us.as_bytes());
             }
         }
-        Ok(())
+
+        // strftime with doubling buffer until it fits (obsize *= 2).
+        let mut cap = self.format.len().max(64) * 2;
+        loop {
+            let mut buf = vec![0u8; cap];
+            // SAFETY: `buf` is writable for `cap` bytes; `patched` is
+            // NUL-terminated; `t` is a valid `struct tm`.
+            let n = unsafe {
+                libc::strftime(
+                    buf.as_mut_ptr() as *mut libc::c_char,
+                    cap,
+                    patched.as_ptr() as *const libc::c_char,
+                    &t,
+                )
+            };
+            if n == 0 {
+                cap *= 2;
+                continue;
+            }
+            buf.truncate(n);
+            return Ok(buf);
+        }
     }
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+    /// Stream `input` to `output`, prefixing each line with a timestamp
+    /// and a single space — matching the OpenBSD char-loop contract.
+    pub fn process<R: BufRead, W: Write>(&mut self, mut input: R, mut output: W) -> io::Result<()> {
+        let mut line: Vec<u8> = Vec::new();
+        loop {
+            line.clear();
+            let n = input.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            let ts = self.timestamp()?;
+            output.write_all(&ts)?;
+            output.write_all(b" ")?;
+            output.write_all(&line)?;
+        }
+        output.flush()
+    }
+}
+
+/// Port of OpenBSD `fmtfmt`: rewrite `%.S`/`%.s`/`%.T` into the matching
+/// strftime spec followed by `.` and six patchable bytes; returns the
+/// transformed format (NUL-terminated for `strftime`) plus patch offsets.
+fn transform_format(format: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut buf = Vec::with_capacity(format.len() * 10 + 1);
+    buf.extend_from_slice(format);
+    buf.push(0);
+    let mut patches = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < buf.len() {
+        if buf[i] != b'%' {
+            i += 1;
+            continue;
+        }
+        // Skip over "%%" pairs like strchr+f[1]=='%' loop.
+        if buf[i + 1] == b'%' {
+            i += 2;
+            continue;
+        }
+        // Candidate specifier at i+1; check for %.S/%.s/%.T.
+        if i + 2 < buf.len() && buf[i + 1] == b'.' {
+            let spec = buf[i + 2];
+            if matches!(spec, b'S' | b's' | b'T') {
+                // "%.<spec>" -> "%<spec>." + 6 placeholder bytes
+                buf[i + 1] = spec;
+                buf[i + 2] = b'.';
+                let pos = i + 3;
+                patches.push(pos);
+                // Insert 6 bytes at pos.
+                let tail: Vec<u8> = buf[pos..].to_vec();
+                buf.truncate(pos);
+                buf.extend_from_slice(&[0u8; 6]);
+                buf.extend_from_slice(&tail);
+                i = pos + 6;
+                continue;
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        i += 1;
     }
+    (buf, patches)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
     #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn transform_plain_format_untouched() {
+        let (buf, patches) = transform_format(b"%Y-%m-%d");
+        assert!(patches.is_empty());
+        assert_eq!(&buf[..buf.len() - 1], b"%Y-%m-%d");
+        assert_eq!(buf.last(), Some(&0));
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
+    fn transform_subsecond_specs() {
+        let (buf, patches) = transform_format(b"%H:%M:%.S end %.s %.T");
+        assert_eq!(patches.len(), 3);
+        let s = String::from_utf8_lossy(&buf);
+        assert!(s.contains("%S."));
+        assert!(s.contains("%s."));
+        assert!(s.contains("%T."));
+        // each patch position is followed by 6 bytes then more content
+        for &p in &patches {
+            assert!(p + 6 < buf.len());
         }
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    fn transform_skips_escaped_percent() {
+        let (_buf, patches) = transform_format(b"%%.S %%.T");
+        assert!(patches.is_empty());
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn timestamp_absolute_renders() {
+        let mut ts = Ts::new(Mode::Absolute, false, Some("%Y")).unwrap();
+        let out = ts.timestamp().unwrap();
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|b| b.is_ascii_digit()));
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    fn timestamp_default_format() {
+        let mut ts = Ts::new(Mode::Absolute, false, None).unwrap();
+        let out = ts.timestamp().unwrap();
+        // "%b %d %H:%M:%S" -> e.g. "Dec 28 10:30:00"
+        let s = String::from_utf8_lossy(&out);
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts[2].contains(':'));
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    fn incremental_grows() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut ts = Ts::new(Mode::Incremental, false, Some("%H:%M:%S")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let first = ts.timestamp().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = ts.timestamp().unwrap();
+        // first measures time since engine start (>0), second since first
+        let s1 = String::from_utf8_lossy(&first);
+        let s2 = String::from_utf8_lossy(&second);
+        assert_ne!(first, second);
+        assert!(s1.contains(':') && s2.contains(':'));
     }
 
     #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
+    fn subsecond_patch_renders_digits() {
+        let mut ts = Ts::new(Mode::Absolute, false, Some("%H:%M:%.S")).unwrap();
+        let out = ts.timestamp().unwrap();
+        let s = String::from_utf8_lossy(&out);
+        // "HH:MM:SS.ffffff"
+        let tail = s.rsplit('.').next().unwrap();
+        assert_eq!(tail.len(), 6);
+        assert!(tail.chars().all(|c| c.is_ascii_digit()));
     }
 
     #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
+    fn process_prefixes_each_line() {
+        let mut ts = Ts::new(Mode::Absolute, false, Some("%Y")).unwrap();
+        let input = b"foo\n\nbar\npartial".as_slice();
+        let mut out = Vec::new();
+        ts.process(input, &mut out).unwrap();
+        let s = String::from_utf8_lossy(&out);
+        let lines: Vec<&str> = s.lines().collect();
+        assert_eq!(lines.len(), 4);
+        for l in lines {
+            assert!(l.starts_with(|c: char| c.is_ascii_digit()));
+            assert!(l[4..].starts_with(' '));
+        }
+        assert!(s.contains("foo"));
+        assert!(s.contains("partial"));
+    }
 
-        // Act
-        let res = reg.init_all();
+    #[test]
+    fn empty_input_produces_no_output() {
+        let mut ts = Ts::new(Mode::Absolute, false, None).unwrap();
+        let mut out = Vec::new();
+        ts.process(b"".as_slice(), &mut out).unwrap();
+        assert!(out.is_empty());
+    }
 
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    #[test]
+    fn timespec_sub_borrow() {
+        let a = Timespec {
+            sec: 10,
+            nsec: 500_000_000,
+        };
+        let b = Timespec {
+            sec: 5,
+            nsec: 800_000_000,
+        };
+        let d = Timespec::sub(a, b);
+        assert_eq!(d.sec, 4);
+        assert_eq!(d.nsec, 700_000_000);
     }
 }

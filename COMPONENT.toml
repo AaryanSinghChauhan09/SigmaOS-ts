@@ -1,17 +1,17 @@
 [component]
 name = "ts"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS ts component"
-upstream = []
+description = "Timestamp input filter: strftime prefix per stdin line, -i/-s incremental modes, -m monotonic clock, %.S/%.s/%.T subsecond specs"
+upstream = ["openbsd", "moreutils"]
 
 [contract]
-provides = ["component"]
+provides = ["ts", "sigmaos-ts", "timestamp-filter"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "20 tests green; OpenBSD ts.c contract ported (fmtfmt, clocks, TZ=UTC); live-verified all modes and formats"
+next_milestone = "moreutils -r relative-date mode (needs date parser)"

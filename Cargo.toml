@@ -1,22 +1,23 @@
 [package]
-name = "ts"
+name = "sigmaos-ts"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
 description = "SigmaOS component: ts"
-repository = "https://github.com/AaryanSinghChauhan09/ts"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-ts"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
 categories = ["os"]
 publish = false
 
 [lib]
-name = "ts_lib"
+name = "sigmaos_ts_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
+libc = "0.2"
 thiserror = "1.0"
 log = "0.4"
 
