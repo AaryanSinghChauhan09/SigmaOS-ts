@@ -1,4 +1,4 @@
-# STATUS — SigmaOS-ts
+# STATUS — SigmaOS-SigmaOS-ts
 
 ## Maturity: Beta
 

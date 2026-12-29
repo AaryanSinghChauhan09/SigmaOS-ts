@@ -1,4 +1,4 @@
-# SigmaOS-ts
+# SigmaOS-SigmaOS-ts
 
 `ts` — timestamp input filter. Prepends a `strftime`-formatted timestamp
 to every line of stdin. Clean-room Rust port of OpenBSD `usr.bin/ts`
